@@ -59,4 +59,12 @@ sbatch --partition=4090 --gres=gpu:1 --mem=48G --time=02:00:00 \
     --graphs-json tmp/graphs_core.json \
     --out-dir tmp/hpdc_e1_4090_\${SLURM_JOB_ID} \
     --suite e1a"
+
+=== 7) Submit E5 Cross-Algorithm Generality (BFS + Async Delta-PageRank) on ada-A100 ===
+sbatch --partition=a100 --gres=gpu:1 --mem=64G --time=02:00:00 \
+  --job-name=mlmq_e5_gen --output=tmp/hpdc_e5_gen_%j.log \
+  --wrap="python3 scripts/hpdc/run_e5_generality.py \
+    --build-dir tmp/hpdc_a100_build \
+    --graphs-json tmp/graphs_core.json \
+    --out-dir tmp/hpdc_e5_a100_\${SLURM_JOB_ID}"
 EOF

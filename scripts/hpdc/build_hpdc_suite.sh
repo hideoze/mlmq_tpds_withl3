@@ -74,6 +74,27 @@ build_one mlmq_full_cycles -DUNIFIED_PERSISTENT_KERNEL=true -DCYCLE_BREAKDOWN=tr
 # --- E3-C: Larger L1 Capacity Sweep Binary (MAX_L1_CAP=128) ---
 build_one mlmq_cap128      -DMAX_L1_CAP=128 -DMLMQ_DISABLE_HEAP_QUEUES
 
+# --- E5: Cross-Algorithm Generality (BFS & Async Delta-PageRank) ---
+echo "[BUILD] mlmq_bfs ($ARCH) ..."
+"$NVCC" "$ROOT/BFS/bfs.cu" "$ROOT/SSSP/csr_graph.cu" -o "$OUT/mlmq_bfs" \
+    "${BASE_FLAGS[@]}" "-I$ROOT/SSSP" > "$OUT/mlmq_bfs.build.log" 2>&1
+sha256sum "$OUT/mlmq_bfs" >> "$OUT/binaries.sha256"
+
+echo "[BUILD] mlmq_bfs_work ($ARCH) ..."
+"$NVCC" "$ROOT/BFS/bfs.cu" "$ROOT/SSSP/csr_graph.cu" -o "$OUT/mlmq_bfs_work" \
+    "${BASE_FLAGS[@]}" "-I$ROOT/SSSP" -DWORK_COUNT=true > "$OUT/mlmq_bfs_work.build.log" 2>&1
+sha256sum "$OUT/mlmq_bfs_work" >> "$OUT/binaries.sha256"
+
+echo "[BUILD] mlmq_pagerank ($ARCH) ..."
+"$NVCC" "$ROOT/PageRank/pagerank.cu" "$ROOT/SSSP/csr_graph.cu" -o "$OUT/mlmq_pagerank" \
+    "${BASE_FLAGS[@]}" "-I$ROOT/SSSP" > "$OUT/mlmq_pagerank.build.log" 2>&1
+sha256sum "$OUT/mlmq_pagerank" >> "$OUT/binaries.sha256"
+
+echo "[BUILD] mlmq_pagerank_work ($ARCH) ..."
+"$NVCC" "$ROOT/PageRank/pagerank.cu" "$ROOT/SSSP/csr_graph.cu" -o "$OUT/mlmq_pagerank_work" \
+    "${BASE_FLAGS[@]}" "-I$ROOT/SSSP" -DWORK_COUNT=true > "$OUT/mlmq_pagerank_work.build.log" 2>&1
+sha256sum "$OUT/mlmq_pagerank_work" >> "$OUT/binaries.sha256"
+
 # --- Host E4-W Reweight Tool ---
 g++ -O3 -std=c++17 "$ROOT/graph_transform/reweight_gr.cpp" -o "$OUT/reweight_gr"
 sha256sum "$OUT/reweight_gr" >> "$OUT/binaries.sha256"
