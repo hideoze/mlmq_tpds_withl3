@@ -1,26 +1,36 @@
-CC=nvcc
+CC ?= nvcc
+ARCH ?= sm_80
+COMPUTE := $(subst sm_,compute_,$(ARCH))
 
-LFLAGS=-lcusparse
+INCLUDE_DIR := ../core/include
+LFLAGS := -lcuda -lcudart
+EXTRA_FLAGS ?=
 
-INCLUDE_DIR=../core/include
-LIB_DIR=../build
-UTILS_DIR=/a100-data/wyh/boost_1_87_0/
+# Default clean timing build (WORK_COUNT=false, no L3, zero Boost dependency)
+NVCC_FLAGS := -O3 -m64 -gencode=arch=$(COMPUTE),code=$(ARCH) -rdc=true \
+              -Xptxas -v -w $(EXTRA_FLAGS)
 
-# Other queues
-FLAG= -O3 -m64 -gencode=arch=compute_80,code=sm_80 -rdc=true -lcuda -lcudart -w
-# For heap queue
-#FLAG=-O3 -m64 -Xptxas -dlcm=cg -rdc=true -gencode=arch=compute_86,code=sm_86 -lcuda -lcudart
+TARGET ?= mlmq_sssp
 
-all: main
+all: $(TARGET)
 
-main: main.cu csr_graph.cu sssp_run.cu
-	$(CC) $^ -o $@ $(FLAG) -I$(INCLUDE_DIR) -I$(UTILS_DIR) -L$(LIB_DIR) $(LFLAGS)
+$(TARGET): main.cu csr_graph.cu sssp_run.cu sssp.cuh paras.h benchmark.h \
+           $(INCLUDE_DIR)/common.h $(INCLUDE_DIR)/ml_queue.cuh \
+           $(INCLUDE_DIR)/l1_queue.cuh $(INCLUDE_DIR)/l2_queue.cuh \
+           $(INCLUDE_DIR)/graph_info.h $(INCLUDE_DIR)/adaptive.h
+	$(CC) main.cu csr_graph.cu sssp_run.cu -o $@ $(NVCC_FLAGS) -I$(INCLUDE_DIR) $(LFLAGS)
 
-.PHONY:
+# Convenience targets for HPDC ablation & profiling builds
+unified:
+	$(MAKE) TARGET=mlmq_unified EXTRA_FLAGS="-DUNIFIED_PERSISTENT_KERNEL=true $(EXTRA_FLAGS)"
 
-again:
-	make clean
-	make --quiet -j4
+rcd:
+	$(MAKE) TARGET=mlmq_rcd EXTRA_FLAGS="-DRCD_DIAG=true -DWORK_COUNT=true $(EXTRA_FLAGS)"
+
+cycles:
+	$(MAKE) TARGET=mlmq_cycles EXTRA_FLAGS="-DUNIFIED_PERSISTENT_KERNEL=true -DCYCLE_BREAKDOWN=true $(EXTRA_FLAGS)"
 
 clean:
-	rm main
+	rm -f mlmq_sssp mlmq_unified mlmq_rcd mlmq_cycles main
+
+.PHONY: all unified rcd cycles clean

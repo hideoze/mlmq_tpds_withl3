@@ -156,6 +156,7 @@ public:
         }
 
         __syncwarp();
+        return WRITE_SUCCESS;
     }
 
     __device__ void manager_run(int wid, int lane_id)

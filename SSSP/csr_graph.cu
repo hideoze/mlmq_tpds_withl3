@@ -14,7 +14,6 @@
 
 
 #include "csr_graph.h"
-#include <boost/mpl/if.hpp>
 #include <algorithm>
 #include <deque>
 #include <fstream>

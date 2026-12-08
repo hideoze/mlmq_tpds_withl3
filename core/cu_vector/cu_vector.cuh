@@ -1,12 +1,12 @@
 #pragma once
 #include "common.h"
 #include <cub/cub.cuh>
-#define MEM_BLOCK_SIZE 256
 
 // read/write in a multiple-write-multiple-read way
 template <typename eletype>
 struct l2_vector_queue
 {
+    static constexpr int VEC_MEM_BLOCK_SIZE = 256;
     // Not considered: When read_pos / write_reserve / write_done overflow.
     eletype *data;
 
@@ -31,10 +31,10 @@ struct l2_vector_queue
     {
         batchSize = setup.s_l2_batch_size;
 
-        total_size = max_size / sizeof(eletype) / MEM_BLOCK_SIZE * MEM_BLOCK_SIZE;
+        total_size = max_size / sizeof(eletype) / VEC_MEM_BLOCK_SIZE * VEC_MEM_BLOCK_SIZE;
         cudaMalloc(&data, sizeof(eletype) * total_size);
 
-        total_block_size = total_size / MEM_BLOCK_SIZE;
+        total_block_size = total_size / VEC_MEM_BLOCK_SIZE;
         cudaMalloc(&block_write_done, sizeof(int) * total_block_size);
         cudaMemset(block_write_done, 0, sizeof(int) * total_block_size);
 
@@ -60,9 +60,9 @@ struct l2_vector_queue
     {
         batchSize = setup.s_l2_batch_size;
 
-        total_size = max_size / sizeof(eletype) / MEM_BLOCK_SIZE * MEM_BLOCK_SIZE;
+        total_size = max_size / sizeof(eletype) / VEC_MEM_BLOCK_SIZE * VEC_MEM_BLOCK_SIZE;
 
-        total_block_size = total_size / MEM_BLOCK_SIZE;
+        total_block_size = total_size / VEC_MEM_BLOCK_SIZE;
         cudaMemset(block_write_done, 0, sizeof(int) * total_block_size);
 
         cudaMemset(read_pos, 0, sizeof(int));
@@ -138,10 +138,10 @@ struct l2_vector_queue
             *local_read_ptr += read_num;
             if (*local_read_ptr == *local_dst_read_ptr)
             {
-                // assume l2_batch_size <= MEM_BLOCK_SIZE
-                if (*local_dst_read_ptr % MEM_BLOCK_SIZE == 0)
-                    block_write_done[((*local_dst_read_ptr - 1) / MEM_BLOCK_SIZE) % total_block_size] = 0;
-                // for (int block_idx = *local_read_ptr / MEM_BLOCK_SIZE; block_idx < *local_dst_read_ptr / MEM_BLOCK_SIZE; block_idx++)
+                // assume l2_batch_size <= VEC_MEM_BLOCK_SIZE
+                if (*local_dst_read_ptr % VEC_MEM_BLOCK_SIZE == 0)
+                    block_write_done[((*local_dst_read_ptr - 1) / VEC_MEM_BLOCK_SIZE) % total_block_size] = 0;
+                // for (int block_idx = *local_read_ptr / VEC_MEM_BLOCK_SIZE; block_idx < *local_dst_read_ptr / VEC_MEM_BLOCK_SIZE; block_idx++)
                 //     block_write_done[block_idx % total_block_size] = 0;
                 *local_read_ptr = -1;
             }
@@ -167,7 +167,7 @@ struct l2_vector_queue
             int write_idx = cpy_iter + lane_id;
             bool write_valid = write_idx < write_num;
             int global_idx = (current_reserve + write_idx) % total_size;
-            int block_idx = global_idx / MEM_BLOCK_SIZE;
+            int block_idx = global_idx / VEC_MEM_BLOCK_SIZE;
             
             unsigned write_mask = __ballot_sync(FULL_MASK, write_valid);
             unsigned block_mask = __match_any_sync(write_mask, block_idx);
@@ -194,8 +194,8 @@ struct l2_vector_queue
         int old_write_reserve = *write_reserve;
         if (old_write_reserve > *read_pos)
         {
-            int start_block_idx = *read_pos / MEM_BLOCK_SIZE;
-            int end_block_idx = old_write_reserve / MEM_BLOCK_SIZE;
+            int start_block_idx = *read_pos / VEC_MEM_BLOCK_SIZE;
+            int end_block_idx = old_write_reserve / VEC_MEM_BLOCK_SIZE;
 
             int nofull_block_lane = 0;
             int nofull_block_write_done = 0;
@@ -209,7 +209,7 @@ struct l2_vector_queue
                 bool block_nofull = true;
 
                 if (block_valid)
-                    block_nofull = current_write_done != MEM_BLOCK_SIZE;
+                    block_nofull = current_write_done != VEC_MEM_BLOCK_SIZE;
 
                 unsigned nofull_mask = __ballot_sync(FULL_MASK, block_nofull);
                 __syncwarp();
@@ -222,7 +222,7 @@ struct l2_vector_queue
             }
             int nofull_block_idx = i + nofull_block_lane;
 
-            int global_addr = nofull_block_idx * MEM_BLOCK_SIZE;
+            int global_addr = nofull_block_idx * VEC_MEM_BLOCK_SIZE;
             // If in the last block must 
             if (nofull_block_idx == end_block_idx)
             {

@@ -43,10 +43,12 @@ class l1_vector_queue
 {
 public:
     eletype data[MAX_L1V_BATCH_SIZE];
-    eletype buffer[MAX_L1V_BATCH_SIZE];
+    eletype buffer[MAX_L1V_BATCH_SIZE + node_size];
     eletype init_limits;
     int batchSize;
     int data_size;
+    int write_back_period; // 0 = disabled (infinity), >0 = periodic flush every wb writes
+    int hop;
 
     __device__ init_status init(int warp_id, int lane_id, eletype init_limits_in, mlmq_setup setup);
 
@@ -63,9 +65,10 @@ class l1_filter_queue
 {
 public:
     eletype data[MAX_L1FQ_BATCH_SIZE];
-    eletype buffer[MAX_L1FQ_BATCH_SIZE];
+    eletype buffer[MAX_L1FQ_BATCH_SIZE + node_size];
     eletype init_limits;
     VALUE_TYPE base;
+    VALUE_TYPE delta;
     int batchSize;
     int data_size;
 
@@ -83,7 +86,7 @@ template <typename eletype>
 class l1_SLF_queue{
 public:
     eletype data[MAX_L1SLF_BATCH_SIZE];
-    eletype buffer[MAX_L1SLF_BATCH_SIZE];
+    eletype buffer[MAX_L1SLF_BATCH_SIZE + node_size];
     eletype init_limits;
     int batchSize;
     int data_size;

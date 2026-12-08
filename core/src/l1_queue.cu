@@ -35,13 +35,16 @@ __device__ int l1_none_queue<eletype> :: get_queue_size()
     return 0;
 }
 
-// l1 vector
+// l1 vector (unified with periodic write-back wb)
 template <typename eletype>
 __device__ init_status l1_vector_queue<eletype> :: init(int warp_id, int lane_id, eletype init_limits_in, mlmq_setup setup)
 {
     init_limits = init_limits_in;
-    batchSize = setup.s_l1_vector_size;
+    batchSize = mlq_min(setup.s_l1_vector_size, MAX_L1V_BATCH_SIZE);
+    if (batchSize < 4) batchSize = 4;
     data_size = 0;
+    write_back_period = setup.s_l1_wb;
+    hop = 0;
     __syncwarp();
 
     return INIT_SUCCESS;
@@ -52,7 +55,8 @@ __device__ read_status l1_vector_queue<eletype> :: read(eletype *node_in, int &r
 {
     if (data_size > 0)
     {
-        read_num = mlq_min(data_size, l1_vector_size / 2);
+        read_num = mlq_min(data_size, batchSize / 2);
+        if (read_num > node_size) read_num = node_size;
         for (int i = lane_id; i < read_num; i+=WARP_SIZE)
             node_in[i] = data[i];
         __syncwarp();
@@ -74,24 +78,51 @@ __device__ read_status l1_vector_queue<eletype> :: read(eletype *node_in, int &r
 template <typename eletype>
 __device__ write_status l1_vector_queue<eletype> :: write(eletype *node_out, eletype *buffer, int &write_num, int &buffer_num, int lane_id, unsigned *debug_time)
 {
+    // If incoming batch would exceed physical backing array, spill existing data first
+    if (data_size + write_num > MAX_L1V_BATCH_SIZE)
+    {
+        int spill_num = data_size;
+        for (int i = lane_id; i < spill_num; i += WARP_SIZE)
+            buffer[buffer_num + i] = data[i];
+        buffer_num += spill_num;
+        __syncwarp();
+        if (!lane_id)
+        {
+            data_size = 0;
+            hop = 0;
+        }
+        __syncwarp();
+    }
+
     for (int i = lane_id; i < write_num; i+=WARP_SIZE)
     {
         data[data_size + i] = node_out[i];
     }
     if (!lane_id)
-        data_size += write_num;
-    __syncwarp();
-    int write_min = batchSize / 2;
-    //int write_back_num = (data_size + 1) / 2;
-    int write_back_num = data_size;
-    if (data_size > write_min)
     {
+        data_size += write_num;
+        hop += 1;
+    }
+    __syncwarp();
+
+    int write_min = batchSize / 2;
+#if (ALG1_COOP == true)
+    bool periodic_flush = (write_back_period > 0 && hop >= write_back_period);
+#else
+    bool periodic_flush = false;
+#endif
+    if (data_size > write_min || periodic_flush)
+    {
+        int write_back_num = data_size;
         for (int i = lane_id; i < write_back_num; i+=WARP_SIZE)
-            buffer[i] = data[data_size - write_back_num + i];
-        buffer_num = write_back_num;
+            buffer[buffer_num + i] = data[data_size - write_back_num + i];
+        buffer_num += write_back_num;
         __syncwarp();
         if (!lane_id)
+        {
             data_size -= write_back_num;
+            hop = 0;
+        }
         __syncwarp();
     }
 
@@ -108,8 +139,10 @@ template <typename eletype>
 __device__ init_status l1_filter_queue<eletype> :: init(int warp_id, int lane_id, eletype init_limits_in, mlmq_setup setup)
 {
     data_size = 0;
-    batchSize = setup.s_l1_filter_size;
+    batchSize = mlq_min(setup.s_l1_filter_size, MAX_L1FQ_BATCH_SIZE);
+    if (batchSize < 4) batchSize = 4;
     base = 0;
+    delta = (setup.s_l1_filter_delta > 0) ? setup.s_l1_filter_delta : (VALUE_TYPE)1;
     init_limits = init_limits_in;
 
     __syncwarp();
@@ -142,18 +175,17 @@ __device__ read_status l1_filter_queue<eletype> :: read(eletype *node_in, int &r
 template <typename eletype>
 __device__ write_status l1_filter_queue<eletype> :: write(eletype *node_out, eletype *buffer, int &write_num, int &buffer_num, int lane_id, unsigned *debug_time)
 {
-    if (data_size == 0)
+    if (data_size == 0 && write_num > 0)
     {
         if (!lane_id)
         {
-            base = (int)(node_out[0].get_data() / l1_filter_delta) * l1_filter_delta;
+            base = (VALUE_TYPE)((long long)(node_out[0].get_data() / delta) * (long long)delta);
         }
     }
     __syncwarp();
 
-    if (data_size >= batchSize / 2)
+    if (data_size >= batchSize / 2 || data_size + write_num > MAX_L1FQ_BATCH_SIZE)
     {
-        //int write_back_num = batchSize / 2;
         int write_back_num = data_size;
 
         for (int i = lane_id; i < write_back_num; i+=WARP_SIZE)
@@ -178,7 +210,7 @@ __device__ write_status l1_filter_queue<eletype> :: write(eletype *node_out, ele
 
         unsigned valid_mask = __ballot_sync(FULL_MASK, valid);
 
-        bool update_local = valid && node_out[i].get_data() < base + l1_filter_delta;
+        bool update_local = valid && node_out[i].get_data() < base + delta;
         unsigned write_local_mask = __ballot_sync(valid_mask, update_local);
         int local_write_num = count_bit(write_local_mask);
         int local_update_pos = count_bit(set_bits(write_local_mask, 0, lane_id, 32));
@@ -193,7 +225,7 @@ __device__ write_status l1_filter_queue<eletype> :: write(eletype *node_out, ele
             data_size += local_write_num;
         }
 
-        bool update_global = valid && node_out[i].get_data() >= base + l1_filter_delta;
+        bool update_global = valid && node_out[i].get_data() >= base + delta;
         unsigned write_global_mask = __ballot_sync(valid_mask, update_global);
         int global_update_pos = count_bit(set_bits(write_global_mask, 0, lane_id, 32));
 
@@ -219,7 +251,8 @@ __device__ init_status l1_SLF_queue<eletype> ::
 init(int warp_id, int lane_id, eletype init_limits_in, mlmq_setup setup)
 {
     init_limits = init_limits_in;
-    batchSize = setup.s_l1_SLF_size;
+    batchSize = mlq_min(setup.s_l1_SLF_size, MAX_L1SLF_BATCH_SIZE);
+    if (batchSize < 4) batchSize = 4;
     l = r = data_size = 0;
     __syncwarp();
 
@@ -229,35 +262,13 @@ init(int warp_id, int lane_id, eletype init_limits_in, mlmq_setup setup)
 template <typename eletype>
 __device__ read_status l1_SLF_queue<eletype> :: read(eletype *node_in, int &read_num, int lane_id)
 {
-    // if(!lane_id) printf("read start\n");
-    // if (data_size > 0)
-    // {
-    //     read_num = mlq_min(data_size, batchSize / 2);
-    //     for (int i = lane_id; i < read_num; i+=WARP_SIZE)
-    //         node_in[i] = data[i];
-    //     __syncwarp();
-    //     for (int i = read_num + lane_id; i < data_size; i+=WARP_SIZE)
-    //         data[i - read_num] = data[i];
-    //     __syncwarp();
-    //     if (lane_id == 0)
-    //         data_size -= read_num;
-    //     __syncwarp();
-    //     return READ_SUCCESS;
-    // }
-    // else
-    // {
-    //     __syncwarp();
-    //     return READ_EMPTY;
-    // }
-
     if (data_size > 0)
     {
-        // assert(read_num==0);
-        read_num = mlq_min(data_size, MAX_L1SLF_BATCH_SIZE/2); // /2
+        read_num = mlq_min(data_size, batchSize / 2);
+        if (read_num > node_size) read_num = node_size;
         for (int i = lane_id; i < read_num; i+=WARP_SIZE){
             int pos = l + i;
-            if(pos >= MAX_L1SLF_BATCH_SIZE) pos -= MAX_L1SLF_BATCH_SIZE;
-            // __syncwarp();
+            if(pos >= batchSize) pos -= batchSize;
             node_in[i] = data[pos];
         }
         __syncwarp();
@@ -265,91 +276,99 @@ __device__ read_status l1_SLF_queue<eletype> :: read(eletype *node_in, int &read
         if (lane_id == 0){
             data_size -= read_num;
             l += read_num;
-            if(l >= MAX_L1SLF_BATCH_SIZE) l -= MAX_L1SLF_BATCH_SIZE;
+            if(l >= batchSize) l -= batchSize;
         }
         __syncwarp();
-        // if(!lane_id) printf("read end %d\n", data_size);
         return READ_SUCCESS;
     }
     else
     {
         __syncwarp();
-        // if(!lane_id) printf("read end %d\n", data_size);
         return READ_EMPTY;
     }
 }
 
-// todo: 调用大小trace
 template <typename eletype>
 __device__ write_status l1_SLF_queue<eletype> :: write(eletype *node_out, eletype *buffer, int &write_num, int &buffer_num, int lane_id, unsigned *debug_time)
 {
-    // if(!lane_id) printf("write start\n");
+    // Guard physical ring capacity before inserting a large batch
+    if (data_size + write_num > batchSize)
+    {
+        int spill_num = data_size;
+        for (int i = lane_id; i < spill_num; i += WARP_SIZE)
+        {
+            int pos = r - (spill_num - i);
+            if (pos < 0) pos += batchSize;
+            buffer[buffer_num + i] = data[pos];
+        }
+        buffer_num += spill_num;
+        __syncwarp();
+        if (!lane_id)
+        {
+            l = r = data_size = 0;
+        }
+        __syncwarp();
+    }
+
     for (int idx = 0; idx < write_num; idx+=WARP_SIZE)
     {
         int i = idx + lane_id;
-        // if(!lane_id) printf("%d %d\n", i, write_num);
-        // __syncwarp();
         bool valid = i < write_num;
         unsigned valid_mask = __ballot_sync(FULL_MASK, valid);
 
-        bool is_left = data_size? node_out[i].get_data() < data[l].get_data() : node_out[i].get_data() < node_out[0].get_data();
-        bool update_left = valid && is_left, update_right = valid && !is_left;
-        unsigned write_left_mask = __ballot_sync(valid_mask, update_left), write_right_mask = __ballot_sync(valid_mask, update_right);
-        int write_left_num = count_bit(write_left_mask), write_right_num = count_bit(write_right_mask);
-        int update_left_pos = count_bit(set_bits(write_left_mask, 0, lane_id, 32)), update_right_pos = count_bit(set_bits(write_right_mask, 0, lane_id, 32));
-        // printf("%d %d %d\n",lane_id, update_left_pos, update_right_pos);
+        VALUE_TYPE ref_dist = data_size ? data[l].get_data() : node_out[0].get_data();
+        bool is_left = valid && (node_out[i].get_data() < ref_dist);
+        bool update_left = valid && is_left;
+        bool update_right = valid && !is_left;
+        unsigned write_left_mask = __ballot_sync(valid_mask, update_left);
+        unsigned write_right_mask = __ballot_sync(valid_mask, update_right);
+        int write_left_num = count_bit(write_left_mask);
+        int write_right_num = count_bit(write_right_mask);
+        int update_left_pos = count_bit(set_bits(write_left_mask, 0, lane_id, 32));
+        int update_right_pos = count_bit(set_bits(write_right_mask, 0, lane_id, 32));
         if (update_left)
         {
             int pos = l - (update_left_pos+1);
-            if(pos<0) pos += MAX_L1SLF_BATCH_SIZE;
-            // __syncwarp();
+            if(pos < 0) pos += batchSize;
             data[pos] = node_out[i];
         }
         else if (update_right){
             int pos = r + update_right_pos;
-            if(pos >= MAX_L1SLF_BATCH_SIZE) pos -= MAX_L1SLF_BATCH_SIZE;
-            // __syncwarp();
+            if(pos >= batchSize) pos -= batchSize;
             data[pos] = node_out[i];
         }
         __syncwarp();
 
         if(!lane_id){
             l -= write_left_num;
-            if(l < 0) l += MAX_L1SLF_BATCH_SIZE;
+            if(l < 0) l += batchSize;
             r += write_right_num;
-            if(r >= MAX_L1SLF_BATCH_SIZE) r -= MAX_L1SLF_BATCH_SIZE;
-            // printf("left num %d right num %d\n", write_left_num, write_right_num);
+            if(r >= batchSize) r -= batchSize;
+            data_size += write_left_num + write_right_num;
         }
         __syncwarp();
     }
     __syncwarp();
 
-    if (!lane_id)
-        data_size += write_num;
-    __syncwarp();
- 
-    // todo: write back
-    int write_min = MAX_L1SLF_BATCH_SIZE / 2;
+    int write_min = batchSize / 2;
     int write_back_num = data_size;
     if (data_size > write_min)
     {
         for (int i = lane_id; i < write_back_num; i+=WARP_SIZE){
             int pos = r - (write_back_num - i);
-            if(pos < 0) pos += MAX_L1SLF_BATCH_SIZE;
-            // __syncwarp();
-            buffer[i] = data[pos];
+            if(pos < 0) pos += batchSize;
+            buffer[buffer_num + i] = data[pos];
         }
-        buffer_num = write_back_num;
+        buffer_num += write_back_num;
         __syncwarp();
         if (!lane_id){
             r -= write_back_num;
-            if(r < 0) r += MAX_L1SLF_BATCH_SIZE;
+            if(r < 0) r += batchSize;
             data_size -= write_back_num;
         }
         __syncwarp();
     }
 
-    // // if(!lane_id) printf("write end %d\n", data_size);
     return WRITE_SUCCESS;
 }
 
@@ -369,10 +388,12 @@ init(int warp_id, int lane_id, eletype init_limits_in, mlmq_setup setup)
         far_num = 0;
         init_limits = init_limits_in;
         base = 0;
-        delta = setup.s_l1_near_far_delta;
+        delta = (setup.s_l1_near_far_delta > 0) ? setup.s_l1_near_far_delta : (VALUE_TYPE)1;
 
-        near_bucket_size = setup.s_l1_near_far_size;
-        far_bucket_size = setup.s_l1_near_far_size;
+        int bsz = mlq_min(setup.s_l1_near_far_size, MAX_L1NFQ_BATCH_SIZE);
+        if (bsz < 4) bsz = 4;
+        near_bucket_size = bsz;
+        far_bucket_size = bsz;
     }
     __syncwarp();
     return INIT_SUCCESS;
@@ -552,23 +573,24 @@ write(eletype *node_out, eletype *buffer, int &write_num, int &buffer_num, int l
     start_time = clock();
 #endif
 
-    // change base and refresh the bucket
+    // change base and refresh the bucket using exact min across far elements
     if (near_num == 0 && far_num > 0)
     {
-
-        VALUE_TYPE update_data_min = data[near_bucket_size].get_data();
-        // update_min.get_data();
-        // reduction for minimum
-        // for (int offset = WARP_SIZE / 2; offset > 0; offset /= 2)
-        // {
-        //     VALUE_TYPE neighbour_data_min = __shfl_down_sync(FULL_MASK, update_data_min, offset);
-        //     update_data_min = mlq_min(neighbour_data_min, update_data_min);
-        // }
-
+        VALUE_TYPE lane_min = DIST_MAX;
+        for (int i = lane_id; i < far_num; i += WARP_SIZE)
+        {
+            VALUE_TYPE v = data[near_bucket_size + i].get_data();
+            if (v < lane_min) lane_min = v;
+        }
+        for (int offset = WARP_SIZE / 2; offset > 0; offset /= 2)
+        {
+            VALUE_TYPE nb = __shfl_down_sync(FULL_MASK, lane_min, offset);
+            if (nb < lane_min) lane_min = nb;
+        }
         // set new base
         if (!lane_id)
         {
-            base = (int)(update_data_min / delta) * delta;
+            base = (VALUE_TYPE)((long long)(lane_min / delta) * (long long)delta);
         }
         __syncwarp();
 

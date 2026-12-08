@@ -16,6 +16,7 @@ struct l2_multi_vector_queue
         {
             mvector[vid].host_init(vector_size, mdata, init_limits, setup);
         }
+        return INIT_SUCCESS;
     }
 
     init_status host_reinit(int max_size, mlmq_mdata &mdata, eletype init_limits, mlmq_setup setup)
@@ -25,6 +26,7 @@ struct l2_multi_vector_queue
         {
             mvector[vid].host_reinit(vector_size, mdata, init_limits, setup);
         }
+        return INIT_SUCCESS;
     }
 
     __device__ init_status device_init(int bid, int wid, int lane_id)
